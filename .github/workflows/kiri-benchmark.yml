@@ -1,0 +1,155 @@
+name: Kiri vs Docker benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [kiri-ci-benchmark]
+
+permissions:
+  contents: read
+
+env:
+  NXF_ANSI_LOG: false
+  CAPSULE_LOG: none
+  NXF_VER: "25.10.4" # Match ci.yml.
+  TEST_PROFILE: test_lfq
+
+jobs:
+  benchmark:
+    name: Cold test_lfq (${{ matrix.runtime }})
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'jpfeuffer/quantms'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, kiri]
+
+    steps:
+      - name: Check out pipeline code
+        uses: actions/checkout@0ad4b8fadaa221de15dcec353f45205ec38ea70b # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Nextflow
+        uses: nf-core/setup-nextflow@v2
+        with:
+          version: ${{ env.NXF_VER }}
+
+      - name: Disk space cleanup
+        uses: jlumbroso/free-disk-space@v1.3.1
+
+      - name: Stage test data without restoring a cache
+        uses: ./.github/actions/stage-test-data
+        with:
+          test_profile: ${{ env.TEST_PROFILE }}
+          cache: "false"
+
+      - name: Set up and verify the cold runtime
+        id: runtime
+        shell: bash
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          KIRI_VERSION: "0.3.2"
+          KIRI_SHA256: 9f010f927330d23ec6cebb3180d348963822057ca792673c7c7d6471e5633591
+        run: |
+          start=$(date +%s%N)
+          # Only the benchmark engine should accept requests on this runner.
+          sudo systemctl mask --runtime --now docker.service docker.socket
+          unset DOCKER_CONTEXT
+          if [[ "$RUNTIME" == kiri ]]; then
+            package="$RUNNER_TEMP/kiri-lite_${KIRI_VERSION}_amd64.deb"
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              "https://github.com/libracoder/kiri/releases/download/v${KIRI_VERSION}/${package##*/}" -o "$package"
+            printf '%s  %s\n' "$KIRI_SHA256" "$package" | sha256sum --check
+            sudo dpkg -i "$package"
+            sudo mkdir -p /etc/kiri
+            sudo touch /etc/kiri/no-docker-sock
+            # Upstream's host-access command starts the service and grants this
+            # already-running user session access via a socket ACL.
+            sudo /usr/bin/kiri host-access "$(id -un)"
+            export DOCKER_HOST=unix:///run/kiri/docker.sock
+          else
+            # Use a new engine store (including a separate managed containerd),
+            # rather than any images preloaded on the runner.
+            printf '{}\n' > "$RUNNER_TEMP/benchmark-daemon.json"
+            export DOCKER_HOST=unix:///run/quantms-benchmark-docker.sock
+            sudo systemd-run --unit=quantms-benchmark-docker --property=Delegate=yes \
+              "$(command -v dockerd)" --config-file="$RUNNER_TEMP/benchmark-daemon.json" \
+              --data-root=/var/lib/quantms-benchmark-docker --exec-root=/run/quantms-benchmark-docker \
+              --pidfile=/run/quantms-benchmark-docker.pid --host="$DOCKER_HOST"
+          fi
+
+          deadline=$((SECONDS + 60))
+          until server=$(timeout 3s docker version --format '{{.Server.Platform.Name}} {{.Server.Version}}'); do
+            if (( SECONDS >= deadline )); then
+              echo "::error::$RUNTIME did not respond at $DOCKER_HOST"
+              exit 1
+            fi
+            sleep 1
+          done
+          case "$RUNTIME:${server,,}" in
+            kiri:kiri\ * | docker:docker\ engine\ *) ;;
+            *) echo "::error::Unexpected server at $DOCKER_HOST: $server"; exit 1 ;;
+          esac
+          images=$(docker image ls --quiet)
+          if [[ -n "$images" ]]; then
+            echo "::error::$RUNTIME image store is not empty"
+            exit 1
+          fi
+          elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+          printf 'docker_host=%s\nserver=%s\nelapsed_ms=%s\n' "$DOCKER_HOST" "$server" "$elapsed_ms" >> "$GITHUB_OUTPUT"
+
+      - name: Time the cold pipeline run
+        id: pipeline
+        shell: bash
+        env:
+          DOCKER_HOST: ${{ steps.runtime.outputs.docker_host }}
+        run: |
+          unset DOCKER_CONTEXT
+          : "${DOCKER_HOST:?Benchmark runtime endpoint is missing}"
+          read -r -a test_data_args <<< "$TEST_DATA_ARGS"
+          start=$(date +%s%N)
+          status=0
+          nextflow run "$GITHUB_WORKSPACE" -profile "$TEST_PROFILE,docker,dev" \
+            --outdir "${TEST_PROFILE}_docker_results" "${test_data_args[@]}" || status=$?
+          elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+          printf 'elapsed_ms=%s\n' "$elapsed_ms" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Report timings
+        if: always()
+        shell: bash
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          SERVER: ${{ steps.runtime.outputs.server }}
+          SETUP_MS: ${{ steps.runtime.outputs.elapsed_ms }}
+          PIPELINE_MS: ${{ steps.pipeline.outputs.elapsed_ms }}
+          PIPELINE_OUTCOME: ${{ steps.pipeline.outcome }}
+        run: |
+          {
+            printf '### %s: %s\n\n' "$RUNTIME" "$TEST_PROFILE"
+            printf '| Engine | Runtime setup (ms) | Pipeline wall time (ms) | Pipeline outcome |\n'
+            printf '| --- | ---: | ---: | --- |\n'
+            printf '| %s | %s | %s | %s |\n' "${SERVER:-n/a}" "${SETUP_MS:-n/a}" \
+              "${PIPELINE_MS:-n/a}" "${PIPELINE_OUTCOME:-n/a}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Capture runtime logs on failure
+        if: failure() && steps.runtime.outcome != 'skipped'
+        shell: bash
+        run: sudo journalctl -u kiri.service -u quantms-benchmark-docker.service --no-pager -n 100
+
+      - name: Upload Nextflow log
+        if: always() && steps.pipeline.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextflow-${{ matrix.runtime }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: .nextflow.log

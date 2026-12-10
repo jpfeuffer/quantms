@@ -101,6 +101,14 @@ GitHub Actions runs the pipeline on this data to ensure it runs through and exit
 If there are any failures then the automated tests fail.
 These tests are run with the latest available version of Nextflow and the minimum required version specified in the pipeline code.
 
+#### Kiri vs Docker benchmark
+
+Once the workflow is on the default branch, manually dispatch [Kiri vs Docker benchmark](https://github.com/bigbio/quantms/actions/workflows/kiri-benchmark.yml) in GitHub Actions to compare [Kiri](https://github.com/libracoder/kiri) with Docker Engine. Both run the CI command with `test_lfq,docker,dev` and the same Nextflow version on separate Ubuntu 24.04 hosted runners. The benchmark disables the test-data cache and starts each pipeline with an empty engine image store and no Nextflow resume.
+
+For an experiment before the workflow is on the default branch, pushes to `kiri-ci-benchmark` run it only in the `jpfeuffer/quantms` fork, with GitHub Actions enabled there.
+
+The run summary reports **runtime setup** (including the Kiri download and install, or starting Docker with a fresh store) and **cold pipeline wall time** (including image pulls) separately. Checkout, Java and Nextflow installation, and test-data staging are outside both timings. Compare only successful runs, and repeat before drawing conclusions: faster container starts do not necessarily make a pipeline dominated by image pulls or computation faster. This workflow does not replace the Docker PR checks or extended Singularity tests.
+
 ### Patch release
 
 > [!WARNING]
